@@ -1,6 +1,6 @@
 {
   "name": "plaud-sync",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Import Plaud recordings (AI summaries and transcripts) into Obsidian via the Plaud MCP server.",
   "main": "main.js",
   "scripts": {

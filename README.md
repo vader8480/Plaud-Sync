@@ -32,10 +32,11 @@ plugins directory instead of copying.
 
 ### Plaud cloud (mobile)
 
-Run **Plaud Sync: Log in to Plaud**. Your browser opens Plaud's sign-in; afterwards Plaud shows a
-page with a ✓ and **“授权成功”** ("Authorized" — Plaud's page is only in Chinese). Allow it to open
-Obsidian, or tap the blue link at the bottom (**“点此手动打开”**, "open manually"). The token is kept
-in this device's local storage, never in the vault, and refreshes automatically.
+Run **Plaud Sync: Log in to Plaud**, then tap **Open Plaud sign-in** in the dialog (phones only let
+an app open the browser from a tap; **Copy link** is the fallback). After signing in, Plaud shows a
+confirmation page with a green check mark — currently only in Chinese — that sends you back to
+Obsidian; if it doesn't, tap the blue link at the bottom of that page. The token is kept in this
+device's local storage, never in the vault, and refreshes automatically.
 
 ### Local (desktop)
 

@@ -266,11 +266,9 @@ export default class PlaudSyncPlugin extends Plugin {
 	async startCloudLogin() {
 		try {
 			const url = await this.cloudAuth.startLogin();
-			new Notice(
-				"Plaud: finish signing in in your browser. When the page shows ✓ “授权成功” (authorized), allow it to open Obsidian — or tap the blue link at the bottom (“点此手动打开”, open manually).",
-				20000
-			);
-			window.open(url);
+			// Opened from a button tap: iOS/Android only let an app open the browser
+			// in direct response to a tap, and the awaits above lose the original one.
+			new SignInLinkModal(this.app, url).open();
 		} catch (err) {
 			this.handleError(err, "login");
 		}
@@ -877,5 +875,39 @@ class YesNoModal extends Modal {
 	onClose() {
 		this.contentEl.empty();
 		this.finish(false);
+	}
+}
+
+/** Lets the user open the Plaud sign-in page with a real tap (required on mobile). */
+class SignInLinkModal extends Modal {
+	constructor(app: App, private url: string) {
+		super(app);
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		this.setTitle("Sign in to Plaud");
+		contentEl.createEl("p", {
+			text: "Sign in to Plaud in your browser. When Plaud shows its green check mark, allow it to open Obsidian, or tap the blue link at the bottom of that page. You'll come back here signed in.",
+		});
+		const buttons = contentEl.createDiv({ cls: "plaud-sync-signin-buttons" });
+		// A real link: Obsidian opens external links in the system browser on every platform.
+		const link = buttons.createEl("a", {
+			text: "Open Plaud sign-in",
+			href: this.url,
+			cls: "mod-cta plaud-sync-signin-link",
+		});
+		link.setAttr("target", "_blank");
+		link.setAttr("rel", "noopener");
+		link.addEventListener("click", () => window.setTimeout(() => this.close(), 300));
+		const copy = buttons.createEl("button", { text: "Copy link" });
+		copy.addEventListener("click", async () => {
+			await navigator.clipboard.writeText(this.url);
+			new Notice("Sign-in link copied. Paste it into your browser.");
+		});
+	}
+
+	onClose() {
+		this.contentEl.empty();
 	}
 }

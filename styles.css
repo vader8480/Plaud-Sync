@@ -6,3 +6,26 @@
 .plaud-sync-suggest-meta {
 	color: var(--text-muted);
 }
+
+.plaud-sync-signin-buttons {
+	display: flex;
+	gap: var(--size-4-2);
+	flex-wrap: wrap;
+	margin-top: var(--size-4-3);
+}
+
+.plaud-sync-signin-link {
+	display: inline-flex;
+	align-items: center;
+	padding: var(--size-4-2) var(--size-4-4);
+	border-radius: var(--button-radius);
+	background-color: var(--interactive-accent);
+	color: var(--text-on-accent);
+	text-decoration: none;
+	font-weight: var(--font-semibold);
+}
+
+.plaud-sync-signin-link:hover {
+	background-color: var(--interactive-accent-hover);
+	color: var(--text-on-accent);
+}

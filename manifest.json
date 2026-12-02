@@ -1,7 +1,7 @@
 {
   "id": "plaud-sync",
   "name": "Plaud Sync",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "minAppVersion": "1.8.7",
   "description": "Import Plaud recordings (AI summaries and transcripts) into your vault using the Plaud MCP server.",
   "author": "pallen",

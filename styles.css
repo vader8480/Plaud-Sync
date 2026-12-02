@@ -1,20 +1,15 @@
-.plaud-sync-elicit-message {
-	white-space: pre-wrap;
-	user-select: text;
-}
-
-.plaud-sync-suggest-meta {
+.plaud-mcp-suggest-meta {
 	color: var(--text-muted);
 }
 
-.plaud-sync-signin-buttons {
+.plaud-mcp-signin-buttons {
 	display: flex;
 	gap: var(--size-4-2);
 	flex-wrap: wrap;
 	margin-top: var(--size-4-3);
 }
 
-.plaud-sync-signin-link {
+.plaud-mcp-signin-link {
 	display: inline-flex;
 	align-items: center;
 	padding: var(--size-4-2) var(--size-4-4);
@@ -25,7 +20,7 @@
 	font-weight: var(--font-semibold);
 }
 
-.plaud-sync-signin-link:hover {
+.plaud-mcp-signin-link:hover {
 	background-color: var(--interactive-accent-hover);
 	color: var(--text-on-accent);
 }

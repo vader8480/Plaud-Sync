@@ -3,7 +3,7 @@ import { App, requestUrl } from "obsidian";
 /**
  * OAuth 2.1 (authorization code + PKCE, dynamic client registration) against
  * Plaud's hosted MCP server. Works on desktop and mobile: the browser returns
- * to Obsidian through the `obsidian://plaud-sync-auth` URI, which Plaud's server
+ * to Obsidian through the `obsidian://plaud-mcp-auth` URI, which Plaud's server
  * supports via its native-app handoff page.
  *
  * Tokens live in Obsidian's device-local storage, never in the vault.
@@ -11,10 +11,10 @@ import { App, requestUrl } from "obsidian";
 
 export const CLOUD_ORIGIN = "https://mcp.plaud.ai";
 export const CLOUD_MCP_URL = `${CLOUD_ORIGIN}/mcp`;
-export const AUTH_PROTOCOL_ACTION = "plaud-sync-auth";
+export const AUTH_PROTOCOL_ACTION = "plaud-mcp-auth";
 export const REDIRECT_URI = `obsidian://${AUTH_PROTOCOL_ACTION}`;
 
-const STORAGE_KEY = "plaud-sync-cloud-auth";
+const STORAGE_KEY = "plaud-mcp-cloud-auth";
 const PENDING_MAX_AGE_MS = 15 * 60_000;
 
 interface AuthMetadata {
@@ -77,7 +77,7 @@ export class PlaudCloudAuth implements TokenProvider {
 		return url.toString();
 	}
 
-	/** Handle obsidian://plaud-sync-auth?code=…&state=… */
+	/** Handle obsidian://plaud-mcp-auth?code=…&state=… */
 	async completeLogin(params: Record<string, string | undefined>): Promise<void> {
 		const s = this.load();
 		const pending = s.pending;
@@ -125,17 +125,21 @@ export class PlaudCloudAuth implements TokenProvider {
 
 	async logout(): Promise<void> {
 		const s = this.load();
-		const meta = await this.metadata().catch(() => FALLBACK_METADATA);
+		const meta = await this.metadata();
 		if (meta.revocation_endpoint && s.clientId) {
 			for (const token of [s.refreshToken, s.accessToken]) {
 				if (!token) continue;
-				await requestUrl({
-					url: meta.revocation_endpoint,
-					method: "POST",
-					contentType: "application/x-www-form-urlencoded",
-					body: form({ token, client_id: s.clientId }),
-					throw: false,
-				}).catch(() => undefined);
+				try {
+					await requestUrl({
+						url: meta.revocation_endpoint,
+						method: "POST",
+						contentType: "application/x-www-form-urlencoded",
+						body: form({ token, client_id: s.clientId }),
+						throw: false,
+					});
+				} catch {
+					/* best effort: tokens are cleared locally regardless */
+				}
 			}
 		}
 		this.save({ clientId: s.clientId });

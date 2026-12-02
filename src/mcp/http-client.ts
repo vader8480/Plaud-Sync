@@ -1,6 +1,6 @@
 import { requestUrl, RequestUrlResponse } from "obsidian";
-import { McpClient, McpToolError, PROTOCOL_VERSION, parseToolResult } from "./mcp-client";
-import type { TokenProvider } from "./cloud-auth";
+import { McpClient, McpToolError, PROTOCOL_VERSION, parseToolResult } from "./client";
+import type { TokenProvider } from "../auth/cloud-auth";
 
 /**
  * MCP "Streamable HTTP" client for Plaud's hosted server. Uses Obsidian's
@@ -49,19 +49,21 @@ export class HttpMcpClient implements McpClient {
 		const sessionId = this.sessionId;
 		this.sessionId = undefined;
 		this.initPromise = undefined;
-		if (sessionId) {
-			// Best effort: tell the server the session is over.
-			void this.opts.tokens
-				.getAccessToken()
-				.then((token) =>
-					requestUrl({
-						url: this.opts.url,
-						method: "DELETE",
-						headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), "Mcp-Session-Id": sessionId },
-						throw: false,
-					})
-				)
-				.catch(() => undefined);
+		if (sessionId) void this.endSession(sessionId);
+	}
+
+	/** Best effort: tell the server the session is over. */
+	private async endSession(sessionId: string): Promise<void> {
+		try {
+			const token = await this.opts.tokens.getAccessToken();
+			await requestUrl({
+				url: this.opts.url,
+				method: "DELETE",
+				headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), "Mcp-Session-Id": sessionId },
+				throw: false,
+			});
+		} catch {
+			/* ignore */
 		}
 	}
 
@@ -69,10 +71,14 @@ export class HttpMcpClient implements McpClient {
 
 	private ensureStarted(): Promise<void> {
 		if (!this.initPromise) {
-			this.initPromise = this.initialize().catch((err) => {
-				this.initPromise = undefined;
-				throw err;
-			});
+			this.initPromise = (async () => {
+				try {
+					await this.initialize();
+				} catch (err) {
+					this.initPromise = undefined;
+					throw err;
+				}
+			})();
 		}
 		return this.initPromise;
 	}
@@ -184,18 +190,17 @@ function findResponse(res: RequestUrlResponse, id: number): any {
 	return messages.find((m) => m && m.id === id && (m.result !== undefined || m.error !== undefined));
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
-	return new Promise((resolve, reject) => {
-		const t = window.setTimeout(() => reject(new Error(`Plaud cloud request timed out after ${Math.round(ms / 1000)}s`)), ms);
-		p.then(
-			(v) => {
-				window.clearTimeout(t);
-				resolve(v);
-			},
-			(e) => {
-				window.clearTimeout(t);
-				reject(e);
-			}
+async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+	let timer = 0;
+	const timeout = new Promise<never>((_, reject) => {
+		timer = window.setTimeout(
+			() => reject(new Error(`Plaud cloud request timed out after ${Math.round(ms / 1000)}s`)),
+			ms
 		);
 	});
+	try {
+		return await Promise.race([p, timeout]);
+	} finally {
+		window.clearTimeout(timer);
+	}
 }

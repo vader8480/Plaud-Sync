@@ -2,6 +2,7 @@ import {
 	App,
 	Modal,
 	Notice,
+	Platform,
 	Plugin,
 	PluginSettingTab,
 	Setting,
@@ -9,7 +10,9 @@ import {
 	TFile,
 	normalizePath,
 } from "obsidian";
-import { ElicitParams, ElicitResult, McpToolError, StdioMcpClient } from "./mcp-client";
+import { ElicitParams, ElicitResult, McpClient, McpToolError, StdioMcpClient } from "./mcp-client";
+import { HttpMcpClient } from "./http-client";
+import { AUTH_PROTOCOL_ACTION, CLOUD_MCP_URL, PlaudCloudAuth } from "./cloud-auth";
 import {
 	PlaudApi,
 	PlaudRecording,
@@ -38,20 +41,32 @@ interface PlaudSyncSettings {
 }
 
 /**
- * The command that launches the MCP server is a per-device setting kept in
- * Obsidian's local storage — NOT in the vault's data.json — so that anyone who
- * can write to the vault (sync, shared folders) can't make this plugin run an
- * arbitrary program.
+ * Per-device settings, kept in Obsidian's local storage — NOT in the vault's
+ * data.json. The launch command must not be writable by anyone who can write to
+ * the vault (sync, shared folders), and the connection mode / auto-sync choice
+ * differ between a desktop and a phone sharing one synced vault.
  */
+type ConnectionMode = "local" | "cloud";
+
 interface ServerSettings {
+	/** local = run the Plaud MCP server on this computer (desktop only); cloud = Plaud's hosted server. */
+	mode: ConnectionMode;
 	command: string;
 	args: string;
+	/**
+	 * Whether this device runs startup/interval syncs. Off by default on mobile so
+	 * a phone and a desktop don't both import the same new recording before
+	 * Obsidian Sync carries one device's note to the other.
+	 */
+	autoSyncHere: boolean;
 }
 
 /** Pinned on purpose: upgrade deliberately, don't auto-run whatever npm serves as "latest". */
 export const PLAUD_MCP_VERSION = "0.3.15";
 
 const DEFAULT_SERVER: ServerSettings = {
+	mode: Platform.isDesktopApp ? "local" : "cloud",
+	autoSyncHere: !Platform.isMobile,
 	command: "npx",
 	args: `-y @plaud-ai/mcp@${PLAUD_MCP_VERSION}`,
 };
@@ -74,7 +89,8 @@ const DEFAULT_SETTINGS: PlaudSyncSettings = {
 export default class PlaudSyncPlugin extends Plugin {
 	settings!: PlaudSyncSettings;
 	server!: ServerSettings;
-	private client!: StdioMcpClient;
+	cloudAuth!: PlaudCloudAuth;
+	private client!: McpClient;
 	private api!: PlaudApi;
 	private statusEl!: HTMLElement;
 	private syncing = false;
@@ -82,7 +98,11 @@ export default class PlaudSyncPlugin extends Plugin {
 
 	async onload() {
 		await this.loadSettings();
+		this.cloudAuth = new PlaudCloudAuth(this.app, "Obsidian Plaud Sync");
 		this.createClient();
+
+		// Plaud cloud sign-in returns here: obsidian://plaud-sync-auth?code=…&state=…
+		this.registerObsidianProtocolHandler(AUTH_PROTOCOL_ACTION, (params) => void this.finishCloudLogin(params));
 
 		this.statusEl = this.addStatusBarItem();
 		this.setStatus("");
@@ -115,17 +135,19 @@ export default class PlaudSyncPlugin extends Plugin {
 		});
 		this.addCommand({
 			id: "restart-server",
-			name: "Restart Plaud MCP server",
+			name: "Restart Plaud connection",
 			callback: () => {
 				this.createClient();
-				new Notice("Plaud MCP server will restart on next use.");
+				new Notice("Plaud connection will restart on next use.");
 			},
 		});
 
 		this.addSettingTab(new PlaudSyncSettingTab(this.app, this));
 
 		this.app.workspace.onLayoutReady(() => {
-			if (this.settings.syncOnStartup) window.setTimeout(() => void this.sync(true), 5000);
+			if (this.settings.syncOnStartup && this.server.autoSyncHere) {
+				window.setTimeout(() => void this.sync(true), 5000);
+			}
 		});
 		this.scheduleAutoSync();
 	}
@@ -154,6 +176,11 @@ export default class PlaudSyncPlugin extends Plugin {
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, data);
 		const stored = this.app.loadLocalStorage(SERVER_STORAGE_KEY);
 		this.server = Object.assign({}, DEFAULT_SERVER, stored && typeof stored === "object" ? stored : {});
+		if (!Platform.isDesktopApp) this.server.mode = "cloud"; // mobile can't run local programs
+	}
+
+	get mode(): ConnectionMode {
+		return Platform.isDesktopApp ? this.server.mode : "cloud";
 	}
 
 	saveServerSettings() {
@@ -166,6 +193,16 @@ export default class PlaudSyncPlugin extends Plugin {
 
 	createClient() {
 		this.client?.stop();
+		if (this.mode === "cloud") {
+			this.client = new HttpMcpClient({
+				url: CLOUD_MCP_URL,
+				tokens: this.cloudAuth,
+				clientName: "obsidian-plaud-sync",
+				clientVersion: this.manifest.version,
+			});
+			this.api = new PlaudApi(this.client);
+			return;
+		}
 		this.client = new StdioMcpClient({
 			command: this.server.command.trim() || DEFAULT_SERVER.command,
 			args: splitArgs(this.server.args),
@@ -186,7 +223,7 @@ export default class PlaudSyncPlugin extends Plugin {
 		if (this.autoSyncHandle) window.clearInterval(this.autoSyncHandle);
 		this.autoSyncHandle = undefined;
 		const mins = this.settings.autoSyncMinutes;
-		if (mins > 0) {
+		if (mins > 0 && this.server.autoSyncHere) {
 			this.autoSyncHandle = window.setInterval(() => void this.sync(true), mins * 60_000);
 			this.registerInterval(this.autoSyncHandle);
 		}
@@ -212,6 +249,7 @@ export default class PlaudSyncPlugin extends Plugin {
 	}
 
 	async login() {
+		if (this.mode === "cloud") return this.startCloudLogin();
 		const notice = new Notice("Plaud: starting sign-in… confirm the prompt, then finish in your browser.", 0);
 		try {
 			const text = await this.api.login();
@@ -225,7 +263,36 @@ export default class PlaudSyncPlugin extends Plugin {
 		}
 	}
 
+	async startCloudLogin() {
+		try {
+			const url = await this.cloudAuth.startLogin();
+			new Notice(
+				"Plaud: finish signing in in your browser. When the page shows ✓ “授权成功” (authorized), allow it to open Obsidian — or tap the blue link at the bottom (“点此手动打开”, open manually).",
+				20000
+			);
+			window.open(url);
+		} catch (err) {
+			this.handleError(err, "login");
+		}
+	}
+
+	private async finishCloudLogin(params: Record<string, string | undefined>) {
+		try {
+			await this.cloudAuth.completeLogin(params);
+			this.createClient();
+			new Notice("Plaud: signed in to Plaud cloud.");
+		} catch (err) {
+			this.handleError(err, "login");
+		}
+	}
+
 	async logout() {
+		if (this.mode === "cloud") {
+			await this.cloudAuth.logout();
+			this.createClient();
+			new Notice("Plaud: signed out of Plaud cloud on this device.");
+			return;
+		}
 		try {
 			const text = await this.api.logout();
 			new Notice(`Plaud: ${summarize(text)}`);
@@ -242,8 +309,9 @@ export default class PlaudSyncPlugin extends Plugin {
 			notice.hide();
 			const who =
 				user?.nickname || user?.name || user?.email || user?.user?.nickname || user?.user?.email || "";
-			const server = this.client.serverInfo ? ` (server ${this.client.serverInfo.version})` : "";
-			new Notice(`Plaud: connected${who ? ` as ${who}` : ""}${server}.`);
+			const where = this.mode === "cloud" ? "Plaud cloud" : "local server";
+			const ver = this.client.serverInfo?.version ? ` ${this.client.serverInfo.version}` : "";
+			new Notice(`Plaud: connected${who ? ` as ${who}` : ""} via ${where}${ver}.`);
 		} catch (err) {
 			notice.hide();
 			this.handleError(err, "connection check");
@@ -559,11 +627,51 @@ class PlaudSyncSettingTab extends PluginSettingTab {
 		};
 		containerEl.empty();
 
-		new Setting(containerEl)
+		const server = this.plugin.server;
+		const saveServer = () => {
+			this.plugin.saveServerSettings();
+			this.plugin.createClient();
+		};
+		const cloud = this.plugin.mode === "cloud";
+
+		if (Platform.isDesktopApp) {
+			new Setting(containerEl)
+				.setName("Connection")
+				.setDesc(
+					"Local runs Plaud's MCP server on this computer. Plaud cloud uses Plaud's hosted server (the only option on mobile). Applies to this device only."
+				)
+				.addDropdown((d) =>
+					d
+						.addOption("local", "Local (this computer)")
+						.addOption("cloud", "Plaud cloud")
+						.setValue(server.mode)
+						.onChange((v) => {
+							server.mode = v as ConnectionMode;
+							saveServer();
+							this.display();
+						})
+				);
+		}
+
+		const account = new Setting(containerEl)
 			.setName("Account")
-			.setDesc("Sign in opens your browser for Plaud OAuth. The token is stored by the Plaud MCP server in ~/.plaud.")
+			.setDesc(
+				cloud
+					? this.plugin.cloudAuth.signedIn
+						? "Signed in to Plaud cloud on this device."
+						: "Not signed in. Log in opens your browser; you'll be sent back to Obsidian."
+					: "Log in opens your browser for Plaud OAuth. The token is stored by the Plaud MCP server in ~/.plaud."
+			)
 			.addButton((b) => b.setButtonText("Log in").onClick(() => void this.plugin.login()))
 			.addButton((b) => b.setButtonText("Check connection").onClick(() => void this.plugin.checkConnection()));
+		if (cloud && this.plugin.cloudAuth.signedIn) {
+			account.addButton((b) =>
+				b.setButtonText("Log out").onClick(async () => {
+					await this.plugin.logout();
+					this.display();
+				})
+			);
+		}
 
 		new Setting(containerEl).setName("Import").setHeading();
 
@@ -669,6 +777,19 @@ class PlaudSyncSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
+			.setName("Automatic sync on this device")
+			.setDesc(
+				"Run the startup and interval syncs on this device. Keep it on for just one device (e.g. your computer) to avoid duplicate notes when several devices share a synced vault."
+			)
+			.addToggle((t) =>
+				t.setValue(server.autoSyncHere).onChange((v) => {
+					server.autoSyncHere = v;
+					this.plugin.saveServerSettings();
+					this.plugin.scheduleAutoSync();
+				})
+			);
+
+		new Setting(containerEl)
 			.setName("Auto-sync interval (minutes)")
 			.setDesc("0 turns auto-sync off.")
 			.addText((t) =>
@@ -682,16 +803,12 @@ class PlaudSyncSettingTab extends PluginSettingTab {
 				})
 			);
 
+		if (cloud) return;
+
 		new Setting(containerEl)
-			.setName("MCP server")
+			.setName("Local MCP server")
 			.setDesc("Stored on this device only, never in the vault.")
 			.setHeading();
-
-		const server = this.plugin.server;
-		const saveServer = () => {
-			this.plugin.saveServerSettings();
-			this.plugin.createClient();
-		};
 
 		new Setting(containerEl)
 			.setName("Command")
@@ -719,7 +836,7 @@ class PlaudSyncSettingTab extends PluginSettingTab {
 					.setIcon("rotate-ccw")
 					.setTooltip("Reset to default")
 					.onClick(() => {
-						Object.assign(server, { command: "npx", args: `-y @plaud-ai/mcp@${PLAUD_MCP_VERSION}` });
+						Object.assign(server, { command: DEFAULT_SERVER.command, args: DEFAULT_SERVER.args });
 						saveServer();
 						this.display();
 					})

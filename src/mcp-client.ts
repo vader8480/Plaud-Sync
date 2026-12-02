@@ -1,11 +1,45 @@
-import { spawn, execFile, ChildProcessWithoutNullStreams } from "child_process";
-import * as os from "os";
-import * as path from "path";
+import type { ChildProcessWithoutNullStreams } from "child_process";
 
 /**
  * Minimal MCP client speaking JSON-RPC 2.0 over stdio (newline-delimited JSON),
- * enough to drive the local Plaud MCP server (`npx -y @plaud-ai/mcp@latest`).
+ * enough to drive the local Plaud MCP server (`npx -y @plaud-ai/mcp@<version>`).
+ *
+ * Node modules are required lazily: this file is also bundled for Obsidian
+ * mobile, where `child_process`/`os`/`path` don't exist. Nothing here touches
+ * Node until a StdioMcpClient is actually started (desktop only).
  */
+const node = {
+	cp: () => require("child_process") as typeof import("child_process"),
+	os: () => require("os") as typeof import("os"),
+	path: () => require("path") as typeof import("path"),
+};
+
+/** What PlaudApi needs from a transport (stdio on desktop, HTTP for Plaud cloud). */
+export interface McpClient {
+	readonly running: boolean;
+	serverInfo?: { name: string; version: string };
+	callTool(name: string, args?: Record<string, unknown>, timeoutMs?: number): Promise<any>;
+	stop(): void;
+}
+
+/** Unwrap a tools/call result: throw on isError, prefer structured content, else parse JSON text. */
+export function parseToolResult(name: string, result: any): any {
+	const text = Array.isArray(result?.content)
+		? result.content
+				.filter((c: any) => c?.type === "text")
+				.map((c: any) => c.text)
+				.join("\n")
+		: "";
+	if (result?.isError) {
+		throw new McpToolError(text || `Plaud tool ${name} failed`, name);
+	}
+	if (result?.structuredContent !== undefined) return result.structuredContent;
+	try {
+		return JSON.parse(text);
+	} catch {
+		return text;
+	}
+}
 
 export type ElicitHandler = (params: ElicitParams) => Promise<ElicitResult>;
 
@@ -60,7 +94,7 @@ interface JsonRpcMessage {
 	error?: { code: number; message: string; data?: unknown };
 }
 
-const PROTOCOL_VERSION = "2025-06-18";
+export const PROTOCOL_VERSION = "2025-06-18";
 
 /** A single JSON-RPC message larger than this is treated as a broken/hostile server. */
 const MAX_LINE_BYTES = 64 * 1024 * 1024;
@@ -68,7 +102,7 @@ const MAX_LINE_BYTES = 64 * 1024 * 1024;
 /** cmd.exe metacharacters: on Windows npx is a .cmd shim and must go through the shell. */
 const WIN_SHELL_META = /[&|<>^%!"`\r\n]/;
 
-export class StdioMcpClient {
+export class StdioMcpClient implements McpClient {
 	private proc?: ChildProcessWithoutNullStreams;
 	private buffer = "";
 	private stderrTail = "";
@@ -96,21 +130,7 @@ export class StdioMcpClient {
 	async callTool(name: string, args: Record<string, unknown> = {}, timeoutMs?: number): Promise<any> {
 		await this.ensureStarted();
 		const result = await this.send("tools/call", { name, arguments: args }, timeoutMs);
-		const text = Array.isArray(result?.content)
-			? result.content
-					.filter((c: any) => c?.type === "text")
-					.map((c: any) => c.text)
-					.join("\n")
-			: "";
-		if (result?.isError) {
-			throw new McpToolError(text || `Plaud tool ${name} failed`, name);
-		}
-		if (result?.structuredContent !== undefined) return result.structuredContent;
-		try {
-			return JSON.parse(text);
-		} catch {
-			return text;
-		}
+		return parseToolResult(name, result);
 	}
 
 	async listTools(): Promise<Array<{ name: string; description?: string }>> {
@@ -145,7 +165,7 @@ export class StdioMcpClient {
 		const env = { ...process.env, PATH: await getUserPath() } as NodeJS.ProcessEnv;
 		this.stderrTail = "";
 
-		const proc = spawn(this.opts.command, this.opts.args, {
+		const proc = node.cp().spawn(this.opts.command, this.opts.args, {
 			env,
 			stdio: ["pipe", "pipe", "pipe"],
 			shell: isWin,
@@ -300,6 +320,8 @@ export function getUserPath(): Promise<string> {
 }
 
 async function computeUserPath(): Promise<string> {
+	const path = node.path();
+	const os = node.os();
 	const sep = path.delimiter;
 	const parts: string[] = [];
 	const add = (p?: string) => {
@@ -326,7 +348,7 @@ function shellPath(): Promise<string | undefined> {
 	const shell = process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
 	const marker = "__PLAUD_SYNC_PATH__";
 	return new Promise((resolve) => {
-		execFile(
+		node.cp().execFile(
 			shell,
 			["-ilc", `printf '%s' "${marker}$PATH${marker}"`],
 			{ timeout: 5000, env: process.env },

@@ -1,5 +1,5 @@
 import { moment } from "obsidian";
-import { StdioMcpClient } from "./mcp-client";
+import type { McpClient } from "./mcp-client";
 
 /** Shapes returned by the Plaud MCP server (@plaud-ai/mcp). */
 
@@ -32,7 +32,7 @@ export interface PlaudSegment {
 export type TranscriptBlock = "transaction" | "transaction_polish";
 
 export class PlaudApi {
-	constructor(private client: StdioMcpClient) {}
+	constructor(private client: McpClient) {}
 
 	/** callTool with backoff on Plaud rate limits (HTTP 429). */
 	private async call(name: string, args: Record<string, unknown>, timeoutMs?: number): Promise<any> {

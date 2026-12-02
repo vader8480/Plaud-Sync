@@ -1,9 +1,18 @@
 # Plaud Sync (Obsidian plugin)
 
-Imports Plaud recordings — AI summaries/notes and transcripts — into your vault by talking to the
-local **Plaud MCP server** (`@plaud-ai/mcp`) over stdio.
+Imports Plaud recordings — AI summaries/notes and transcripts — into your vault through Plaud's
+MCP server. Works on desktop and mobile. Requires Obsidian ≥ 1.8.7.
 
-Desktop only (it launches `npx -y @plaud-ai/mcp@0.3.15` as a child process). Requires Node.js ≥ 20 and Obsidian ≥ 1.8.7.
+## Connection modes
+
+Chosen per device in *Settings → Plaud Sync → Connection*:
+
+| Mode | Where | How |
+| --- | --- | --- |
+| **Local** (desktop default) | macOS / Windows / Linux | Runs `npx -y @plaud-ai/mcp@0.3.15` on your computer over stdio. Needs Node.js ≥ 20. |
+| **Plaud cloud** (mobile, optional on desktop) | Everywhere | Talks to Plaud's hosted server `https://mcp.plaud.ai/mcp` over HTTPS. Nothing to install. |
+
+On iOS/Android the plugin always uses Plaud cloud — phones can't run local programs.
 
 ## Install (manual)
 
@@ -21,6 +30,15 @@ plugins directory instead of copying.
 
 ## Sign in
 
+### Plaud cloud (mobile)
+
+Run **Plaud Sync: Log in to Plaud**. Your browser opens Plaud's sign-in; afterwards Plaud shows a
+page with a ✓ and **“授权成功”** ("Authorized" — Plaud's page is only in Chinese). Allow it to open
+Obsidian, or tap the blue link at the bottom (**“点此手动打开”**, "open manually"). The token is kept
+in this device's local storage, never in the vault, and refreshes automatically.
+
+### Local (desktop)
+
 Run **Plaud Sync: Log in to Plaud** (or the *Log in* button in settings). The Plaud server asks for
 confirmation (shown as an Obsidian dialog), then opens your browser for OAuth on
 `localhost:8199`. The token is saved by the server in `~/.plaud/tokens-mcp.json`, so it is shared
@@ -37,7 +55,14 @@ Alternatively, sign in from a terminal: `npx -y @plaud-ai/mcp@latest login`.
 | Import a recording… | Fuzzy-pick any of your latest 200 recordings and import it (or open it if already imported) |
 | Log in / Log out | Plaud OAuth via the MCP server |
 | Check connection | Calls `get_current_user` |
-| Restart Plaud MCP server | Kills the child process; it restarts on next use |
+| Restart Plaud connection | Drops the server connection; it reconnects on next use |
+
+## Several devices, one vault
+
+If your vault syncs (Obsidian Sync, iCloud…), let **one** device do the automatic syncing — two
+devices syncing at the same time can each import the same new recording before the other's note
+arrives. *Automatic sync on this device* is on by default on desktop and off on mobile; you can
+still sync manually anywhere with the ribbon icon or **Sync recent recordings**.
 
 ## How notes look
 
@@ -67,6 +92,8 @@ move notes freely. Recordings with no summary or transcript yet are skipped and 
 - **Pinned server version.** The plugin runs a fixed `@plaud-ai/mcp` version, not `@latest`, so a
   new (or compromised) npm release never runs without you choosing it. To upgrade, change the
   version in *Settings → Plaud Sync → Arguments*.
+- **Cloud sign-in** uses OAuth 2.1 with PKCE and per-device registration; codes and tokens are only
+  ever sent to `mcp.plaud.ai`, and the sign-in response must match one started on the same device.
 - **Server command stays on this device.** *Command* and *Arguments* are kept in Obsidian's local
   storage, not in the vault, so anyone who can write to your vault (sync, shared folders) can't make
   the plugin run a different program.

@@ -60,3 +60,7 @@ move notes freely. Recordings with no summary or transcript yet are skipped and 
 - **Not signed in / 401** — run *Log in to Plaud*. If token refresh keeps failing, delete
   `~/.plaud/tokens-mcp.json` and sign in again.
 - First start can take a while as `npx` downloads the package.
+
+## License
+
+[MIT](LICENSE)

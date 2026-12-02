@@ -1,0 +1,8 @@
+.plaud-sync-elicit-message {
+	white-space: pre-wrap;
+	user-select: text;
+}
+
+.plaud-sync-suggest-meta {
+	color: var(--text-muted);
+}

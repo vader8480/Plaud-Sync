@@ -62,6 +62,12 @@ interface JsonRpcMessage {
 
 const PROTOCOL_VERSION = "2025-06-18";
 
+/** A single JSON-RPC message larger than this is treated as a broken/hostile server. */
+const MAX_LINE_BYTES = 64 * 1024 * 1024;
+
+/** cmd.exe metacharacters: on Windows npx is a .cmd shim and must go through the shell. */
+const WIN_SHELL_META = /[&|<>^%!"`\r\n]/;
+
 export class StdioMcpClient {
 	private proc?: ChildProcessWithoutNullStreams;
 	private buffer = "";
@@ -132,13 +138,17 @@ export class StdioMcpClient {
 	// ---------------------------------------------------------------------
 
 	private async start(): Promise<void> {
+		const isWin = process.platform === "win32";
+		if (isWin && [this.opts.command, ...this.opts.args].some((a) => WIN_SHELL_META.test(a))) {
+			throw new Error("Plaud MCP server command contains shell metacharacters (& | < > ^ % ! \" `), which are not allowed on Windows.");
+		}
 		const env = { ...process.env, PATH: await getUserPath() } as NodeJS.ProcessEnv;
 		this.stderrTail = "";
 
 		const proc = spawn(this.opts.command, this.opts.args, {
 			env,
 			stdio: ["pipe", "pipe", "pipe"],
-			shell: process.platform === "win32",
+			shell: isWin,
 			windowsHide: true,
 		});
 		this.proc = proc;
@@ -208,6 +218,11 @@ export class StdioMcpClient {
 
 	private onData(chunk: string): void {
 		this.buffer += chunk;
+		if (this.buffer.length > MAX_LINE_BYTES && this.buffer.indexOf("\n") < 0) {
+			this.failAll(new Error("Plaud MCP server sent an oversized message; stopping it."));
+			this.stop();
+			return;
+		}
 		let idx: number;
 		while ((idx = this.buffer.indexOf("\n")) >= 0) {
 			const line = this.buffer.slice(0, idx).trim();

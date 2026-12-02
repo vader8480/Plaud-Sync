@@ -18,13 +18,13 @@ import {
 	formatDuration,
 	formatTranscript,
 	isRateLimit,
+	isUnedited,
 	recordingMoment,
+	stampHash,
 	sanitizeFileName,
 } from "./plaud";
 
 interface PlaudSyncSettings {
-	command: string;
-	args: string;
 	folder: string;
 	fileNameFormat: string;
 	includeSummary: boolean;
@@ -37,9 +37,28 @@ interface PlaudSyncSettings {
 	autoSyncMinutes: number;
 }
 
-const DEFAULT_SETTINGS: PlaudSyncSettings = {
+/**
+ * The command that launches the MCP server is a per-device setting kept in
+ * Obsidian's local storage — NOT in the vault's data.json — so that anyone who
+ * can write to the vault (sync, shared folders) can't make this plugin run an
+ * arbitrary program.
+ */
+interface ServerSettings {
+	command: string;
+	args: string;
+}
+
+/** Pinned on purpose: upgrade deliberately, don't auto-run whatever npm serves as "latest". */
+export const PLAUD_MCP_VERSION = "0.3.15";
+
+const DEFAULT_SERVER: ServerSettings = {
 	command: "npx",
-	args: "-y @plaud-ai/mcp@latest",
+	args: `-y @plaud-ai/mcp@${PLAUD_MCP_VERSION}`,
+};
+
+const SERVER_STORAGE_KEY = "plaud-sync-server";
+
+const DEFAULT_SETTINGS: PlaudSyncSettings = {
 	folder: "Plaud",
 	fileNameFormat: "YYYY-MM-DD HHmm",
 	includeSummary: true,
@@ -54,6 +73,7 @@ const DEFAULT_SETTINGS: PlaudSyncSettings = {
 
 export default class PlaudSyncPlugin extends Plugin {
 	settings!: PlaudSyncSettings;
+	server!: ServerSettings;
 	private client!: StdioMcpClient;
 	private api!: PlaudApi;
 	private statusEl!: HTMLElement;
@@ -115,7 +135,29 @@ export default class PlaudSyncPlugin extends Plugin {
 	}
 
 	async loadSettings() {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+		const data = (await this.loadData()) ?? {};
+		// v1.0 kept command/args in data.json. Drop them rather than trusting a
+		// command that came from the vault; only the old default is silently upgraded.
+		if ("command" in data || "args" in data) {
+			const wasDefault =
+				(data.command ?? "npx") === "npx" && /^-y @plaud-ai\/mcp@[\w.]+$/.test(String(data.args ?? "").trim());
+			if (!wasDefault) {
+				new Notice(
+					"Plaud Sync: the MCP server command is now a per-device setting and was reset to the default. Re-enter your custom command in settings if you need it.",
+					15000
+				);
+			}
+			delete data.command;
+			delete data.args;
+			await this.saveData(data);
+		}
+		this.settings = Object.assign({}, DEFAULT_SETTINGS, data);
+		const stored = this.app.loadLocalStorage(SERVER_STORAGE_KEY);
+		this.server = Object.assign({}, DEFAULT_SERVER, stored && typeof stored === "object" ? stored : {});
+	}
+
+	saveServerSettings() {
+		this.app.saveLocalStorage(SERVER_STORAGE_KEY, this.server);
 	}
 
 	async saveSettings() {
@@ -125,11 +167,17 @@ export default class PlaudSyncPlugin extends Plugin {
 	createClient() {
 		this.client?.stop();
 		this.client = new StdioMcpClient({
-			command: this.settings.command.trim() || "npx",
-			args: splitArgs(this.settings.args),
+			command: this.server.command.trim() || DEFAULT_SERVER.command,
+			args: splitArgs(this.server.args),
 			clientName: "obsidian-plaud-sync",
 			clientVersion: this.manifest.version,
-			onElicit: (params) => new ConfirmModal(this.app, params).ask(),
+			onElicit: async (params) => {
+				if (!ConfirmModal.isSupported(params)) {
+					console.warn("[plaud-sync] declined unsupported elicitation request", params?.requestedSchema);
+					return { action: "decline" };
+				}
+				return new ConfirmModal(this.app, params).ask();
+			},
 		});
 		this.api = new PlaudApi(this.client);
 	}
@@ -275,15 +323,25 @@ export default class PlaudSyncPlugin extends Plugin {
 	}
 
 	/**
-	 * Fetch notes + transcript and write a note. Returns undefined when Plaud
-	 * has nothing to show yet (still processing) so it is retried next sync.
+	 * Rebuild an imported note from Plaud. Overwrites the note, so if the user
+	 * has edited it since import they must confirm first (quiet mode refuses).
 	 */
-	/** Rebuild an imported note's content from Plaud (overwrites the note body). */
 	async refreshNote(file: TFile, plaudId: string, quiet = false): Promise<void> {
+		const snapshot = await this.app.vault.read(file);
+		if (!isUnedited(snapshot)) {
+			if (quiet) throw new Error("note was edited since import; not overwriting");
+			const ok = await new YesNoModal(
+				this.app,
+				"Overwrite your changes?",
+				`“${file.basename}” has been edited since it was imported (or predates edit tracking). Refreshing replaces the whole note with Plaud's current version.`,
+				"Overwrite"
+			).ask();
+			if (!ok) return;
+		}
 		const n = quiet ? undefined : new Notice("Plaud: refreshing note…", 0);
 		try {
 			const rec = await this.api.getRecording(plaudId);
-			await this.importRecording(rec, true, file);
+			await this.importRecording(rec, true, { file, snapshot });
 			n?.hide();
 			if (!quiet) new Notice("Plaud: note refreshed.");
 		} catch (err) {
@@ -293,7 +351,16 @@ export default class PlaudSyncPlugin extends Plugin {
 		}
 	}
 
-	async importRecording(rec: PlaudRecording, force = false, target?: TFile): Promise<TFile | undefined> {
+	/**
+	 * Fetch notes + transcript and write a note. Returns undefined when Plaud
+	 * has nothing to show yet (still processing) so it is retried next sync.
+	 * With `target`, overwrites that note — only if it still equals `snapshot`.
+	 */
+	async importRecording(
+		rec: PlaudRecording,
+		force = false,
+		target?: { file: TFile; snapshot: string }
+	): Promise<TFile | undefined> {
 		const s = this.settings;
 		const notes = s.includeSummary ? await this.api.getNotes(rec.id).catch(soft) : [];
 		const segments = s.transcript !== "none" ? await this.api.getTranscript(rec.id, s.transcript).catch(soft) : [];
@@ -301,17 +368,20 @@ export default class PlaudSyncPlugin extends Plugin {
 		const hasSummary = (notes ?? []).some((n) => (n.data_content ?? "").trim());
 		if (!force && !hasSummary && !transcript) return undefined;
 
-		const content = buildNote(rec, notes ?? [], transcript, {
+		const content = stampHash(buildNote(rec, notes ?? [], transcript, {
 			tags: s.tags
 				.split(/[,\s]+/)
 				.map((t) => t.replace(/^#/, ""))
 				.filter(Boolean),
 			collapseTranscript: s.collapseTranscript,
-		});
+		}));
 
 		if (target) {
-			await this.app.vault.modify(target, content);
-			return target;
+			await this.app.vault.process(target.file, (current) => {
+				if (current !== target.snapshot) throw new Error("note changed while refreshing; not overwriting");
+				return content;
+			});
+			return target.file;
 		}
 
 		const folder = normalizePath(s.folder || "/");
@@ -409,24 +479,35 @@ class ConfirmModal extends Modal {
 		this.close();
 	}
 
+	/**
+	 * Plaud only ever asks a single yes/no ("confirm") question. Anything else is
+	 * unexpected, so it is declined without being shown.
+	 */
+	static isSupported(params: ElicitParams): boolean {
+		const props = Object.entries(params?.requestedSchema?.properties ?? {});
+		return (
+			typeof params?.message === "string" &&
+			props.length === 1 &&
+			props[0][1]?.type === "boolean"
+		);
+	}
+
 	onOpen() {
 		const { contentEl } = this;
-		this.setTitle("Plaud");
+		const [[field, spec]] = Object.entries(this.params.requestedSchema!.properties!);
+		this.setTitle("Plaud is asking for confirmation");
 		contentEl.createEl("p", { text: this.params.message, cls: "plaud-sync-elicit-message" });
+		contentEl.createEl("small", {
+			text: `Confirm answers “yes” to: ${spec.title || field}`,
+			cls: "plaud-sync-suggest-meta",
+		});
 		new Setting(contentEl)
 			.addButton((b) => b.setButtonText("Cancel").onClick(() => this.finish({ action: "decline" })))
 			.addButton((b) =>
 				b
 					.setButtonText("Confirm")
 					.setCta()
-					.onClick(() => {
-						// Accept: set every boolean field in the requested form to true.
-						const content: Record<string, unknown> = {};
-						for (const [k, v] of Object.entries(this.params.requestedSchema?.properties ?? {})) {
-							content[k] = v.type === "boolean" ? true : v.default ?? "";
-						}
-						this.finish({ action: "accept", content });
-					})
+					.onClick(() => this.finish({ action: "accept", content: { [field]: true } }))
 			);
 	}
 
@@ -601,25 +682,83 @@ class PlaudSyncSettingTab extends PluginSettingTab {
 				})
 			);
 
-		new Setting(containerEl).setName("MCP server").setHeading();
+		new Setting(containerEl)
+			.setName("MCP server")
+			.setDesc("Stored on this device only, never in the vault.")
+			.setHeading();
+
+		const server = this.plugin.server;
+		const saveServer = () => {
+			this.plugin.saveServerSettings();
+			this.plugin.createClient();
+		};
 
 		new Setting(containerEl)
 			.setName("Command")
 			.setDesc("Launches the Plaud MCP server. Use a full path (e.g. /opt/homebrew/bin/npx) if npx isn't found.")
 			.addText((t) =>
-				t.setValue(s.command).onChange(async (v) => {
-					s.command = v;
-					await save(true);
+				t.setValue(server.command).onChange((v) => {
+					server.command = v;
+					saveServer();
 				})
 			);
 
 		new Setting(containerEl)
 			.setName("Arguments")
+			.setDesc(
+				`Pinned to @plaud-ai/mcp@${PLAUD_MCP_VERSION}. Change the version here to upgrade deliberately; avoid @latest, which runs any new release unreviewed.`
+			)
 			.addText((t) =>
-				t.setValue(s.args).onChange(async (v) => {
-					s.args = v;
-					await save(true);
+				t.setValue(server.args).onChange((v) => {
+					server.args = v;
+					saveServer();
 				})
+			)
+			.addExtraButton((b) =>
+				b
+					.setIcon("rotate-ccw")
+					.setTooltip("Reset to default")
+					.onClick(() => {
+						Object.assign(server, { command: "npx", args: `-y @plaud-ai/mcp@${PLAUD_MCP_VERSION}` });
+						saveServer();
+						this.display();
+					})
 			);
+	}
+}
+
+class YesNoModal extends Modal {
+	private resolve!: (ok: boolean) => void;
+	private settled = false;
+
+	constructor(app: App, private heading: string, private message: string, private yesLabel: string) {
+		super(app);
+	}
+
+	ask(): Promise<boolean> {
+		return new Promise((resolve) => {
+			this.resolve = resolve;
+			this.open();
+		});
+	}
+
+	private finish(ok: boolean) {
+		if (this.settled) return;
+		this.settled = true;
+		this.resolve(ok);
+		this.close();
+	}
+
+	onOpen() {
+		this.setTitle(this.heading);
+		this.contentEl.createEl("p", { text: this.message });
+		new Setting(this.contentEl)
+			.addButton((b) => b.setButtonText("Cancel").onClick(() => this.finish(false)))
+			.addButton((b) => b.setButtonText(this.yesLabel).setWarning().onClick(() => this.finish(true)));
+	}
+
+	onClose() {
+		this.contentEl.empty();
+		this.finish(false);
 	}
 }

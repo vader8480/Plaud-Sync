@@ -148,6 +148,35 @@ function timestamp(ms?: number): string {
 	return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
+// -------------------------------------------------------------------------
+// Untrusted-content handling. Summaries and transcripts derive from whatever
+// was said in a meeting (and from AI output), so treat them as untrusted text:
+// nothing written into the vault may execute or phone home when opened.
+
+const RISKY_HTML =
+	/<(?=\/?\s*(?:img|iframe|frame|video|audio|source|object|embed|script|style|link|meta|svg|math|form|input|base)\b)/gi;
+
+export function neutralizeMarkdown(md: string): string {
+	return (
+		md
+			// Templater commands (run when Templater processes a new file)
+			.replace(/<%/g, "<\\%")
+			// Raw HTML that loads remote resources or executes
+			.replace(RISKY_HTML, "&lt;")
+			// Remote image embeds leak your IP when the note is opened: make them plain links
+			.replace(/!\[([^\]\n]*)\]\(\s*<?(?:https?:)?\/\/[^)\n]*\)/gi, (m) => m.slice(1))
+			// Code-fence languages (dataviewjs, js-engine, …) that plugins execute: render as plain text
+			.replace(/^(\s*(?:>\s*)*)(`{3,}|~{3,})[ \t]*[^\s`~][^\n]*$/gm, "$1$2text")
+			// Dataview inline queries (`= …` / `$= …`)
+			.replace(/`(\s*\$?=)/g, "`\u200B$1")
+	);
+}
+
+/** Single-line, neutralized text (speaker names, titles, transcript utterances). */
+function inlineText(s: string): string {
+	return neutralizeMarkdown(s.replace(/\s+/g, " ").trim());
+}
+
 /** Push every Markdown heading in a note down one level so it nests under our section heading. */
 function demoteHeadings(md: string): string {
 	let inFence = false;
@@ -169,11 +198,12 @@ export function formatTranscript(segments: PlaudSegment[]): string {
 	let start = 0;
 	const flush = () => {
 		if (!buf.length) return;
-		out.push(`**${speaker || "Speaker"}** (${timestamp(start)})\n${buf.join(" ")}`);
+		const who = inlineText(speaker || "Speaker").replace(/\*/g, "") || "Speaker";
+		out.push(`**${who}** (${timestamp(start)})\n${buf.join(" ")}`);
 		buf = [];
 	};
 	for (const seg of segments) {
-		const text = (seg.content ?? "").trim();
+		const text = inlineText(seg.content ?? "");
 		if (!text) continue;
 		if (seg.speaker !== speaker || !buf.length) {
 			flush();
@@ -199,7 +229,7 @@ export function buildNote(
 	const when = recordingMoment(rec);
 	const fm = [
 		"---",
-		`plaud_id: ${rec.id}`,
+		`plaud_id: ${yamlString(rec.id)}`,
 		`title: ${yamlString(rec.name || "Untitled recording")}`,
 		`date: ${when.format("YYYY-MM-DDTHH:mm")}`,
 		rec.duration ? `duration: ${yamlString(formatDuration(rec.duration))}` : "",
@@ -208,11 +238,12 @@ export function buildNote(
 		"---",
 	].filter(Boolean);
 
-	const body: string[] = [`# ${rec.name || "Untitled recording"}`, ""];
+	const body: string[] = [`# ${inlineText(rec.name || "") || "Untitled recording"}`, ""];
 
 	const usable = notes.filter((n) => (n.data_content ?? "").trim());
 	for (const n of usable) {
-		body.push(`## ${n.data_title || n.data_tab_name || "Summary"}`, "", demoteHeadings(n.data_content!.trim()), "");
+		const heading = inlineText(n.data_title || n.data_tab_name || "") || "Summary";
+		body.push(`## ${heading}`, "", demoteHeadings(neutralizeMarkdown(n.data_content!.trim())), "");
 	}
 
 	if (transcript) {
@@ -242,4 +273,35 @@ export function sanitizeFileName(name: string): string {
 		.replace(/\s+/g, " ")
 		.replace(/^[.\s]+|[.\s]+$/g, "")
 		.slice(0, 150) || "Untitled recording";
+}
+
+// -------------------------------------------------------------------------
+// Edit detection: we stamp a hash of what we wrote so "refresh" can tell
+// whether the user has changed the note since.
+
+const HASH_LINE = /^plaud_hash: .*\n/m;
+
+export function contentHash(content: string): string {
+	// FNV-1a 32-bit ×2 (different seeds) — not cryptographic, just change detection.
+	const body = content.replace(HASH_LINE, "");
+	let a = 0x811c9dc5;
+	let b = 0x01000193 ^ 0x5bd1e995;
+	for (let i = 0; i < body.length; i++) {
+		const c = body.charCodeAt(i);
+		a = Math.imul(a ^ c, 0x01000193);
+		b = Math.imul(b ^ c, 0x5bd1e995);
+	}
+	return ((a >>> 0).toString(16).padStart(8, "0") + (b >>> 0).toString(16).padStart(8, "0"));
+}
+
+/** Insert `plaud_hash` right after the plaud_id property. */
+export function stampHash(content: string): string {
+	const hash = contentHash(content);
+	return content.replace(/^(plaud_id: .*\n)/m, `$1plaud_hash: ${hash}\n`);
+}
+
+/** True when the note still matches what the plugin last wrote. */
+export function isUnedited(content: string): boolean {
+	const m = content.match(/^plaud_hash: ([0-9a-f]+)$/m);
+	return !!m && m[1] === contentHash(content);
 }

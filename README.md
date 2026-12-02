@@ -3,7 +3,7 @@
 Imports Plaud recordings — AI summaries/notes and transcripts — into your vault by talking to the
 local **Plaud MCP server** (`@plaud-ai/mcp`) over stdio.
 
-Desktop only (it launches `npx -y @plaud-ai/mcp@latest` as a child process). Requires Node.js ≥ 20.
+Desktop only (it launches `npx -y @plaud-ai/mcp@0.3.15` as a child process). Requires Node.js ≥ 20 and Obsidian ≥ 1.8.7.
 
 ## Install (manual)
 
@@ -33,6 +33,7 @@ Alternatively, sign in from a terminal: `npx -y @plaud-ai/mcp@latest login`.
 | Command | What it does |
 | --- | --- |
 | Sync recent recordings | Imports recordings from the last *N* days that aren't in the vault yet (also the ribbon mic icon) |
+| Refresh this note from Plaud | Rebuilds the open note from Plaud; asks first if you've edited it |
 | Import a recording… | Fuzzy-pick any of your latest 200 recordings and import it (or open it if already imported) |
 | Log in / Log out | Plaud OAuth via the MCP server |
 | Check connection | Calls `get_current_user` |
@@ -60,6 +61,26 @@ move notes freely. Recordings with no summary or transcript yet are skipped and 
 - **Not signed in / 401** — run *Log in to Plaud*. If token refresh keeps failing, delete
   `~/.plaud/tokens-mcp.json` and sign in again.
 - First start can take a while as `npx` downloads the package.
+
+## Security
+
+- **Pinned server version.** The plugin runs a fixed `@plaud-ai/mcp` version, not `@latest`, so a
+  new (or compromised) npm release never runs without you choosing it. To upgrade, change the
+  version in *Settings → Plaud Sync → Arguments*.
+- **Server command stays on this device.** *Command* and *Arguments* are kept in Obsidian's local
+  storage, not in the vault, so anyone who can write to your vault (sync, shared folders) can't make
+  the plugin run a different program.
+- **Plaud text is treated as untrusted.** Summaries and transcripts are cleaned before they're
+  written: Templater tags (`<%`) are escaped, code-block languages are changed to `text` (so
+  `dataviewjs` and similar don't run), Dataview inline queries are disabled, remote image embeds
+  become plain links, and HTML tags that load or run content (`<img>`, `<iframe>`, `<script>`, …)
+  are escaped.
+- **No silent overwrites.** Imported notes carry a `plaud_hash`; *Refresh* asks before replacing a
+  note you've edited.
+- **Narrow confirmations.** The only server prompt accepted is Plaud's single yes/no login
+  confirmation; any other form request is declined.
+- **Your token never passes through the plugin.** The Plaud server stores it in `~/.plaud/` with
+  owner-only permissions. Short-lived download links are never written to notes.
 
 ## License
 

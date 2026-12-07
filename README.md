@@ -79,6 +79,17 @@ npm run dev     # rebuilds main.js on change
 npm run build   # type-check and production build
 ```
 
+### Releasing
+
+```bash
+npm version patch   # or minor / major: bumps manifest.json and versions.json, commits, tags x.y.z
+git push --follow-tags
+```
+
+Pushing the tag runs the *Release Obsidian plugin* GitHub Action, which builds the plugin and
+creates a **draft** release with `main.js`, `manifest.json` and `styles.css` attached. Review the
+notes on GitHub and publish it. The action fails if the tag doesn't match `manifest.json`.
+
 ## License
 
 [MIT](LICENSE)
